@@ -1,0 +1,31 @@
+# 构建产物（143MB，不入库）
+dist/
+build/subcapture/
+build/*.log
+*.exe
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# 打包中间物
+*.manifest
+warn-*.txt
+
+# 会话/密钥/本地配置（绝不入库）
+session.json
+config.local.json
+*.key
+*.pem
+
+# IDE / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 测试临时产物
+setup_debug.log
+vsc_*.txt
