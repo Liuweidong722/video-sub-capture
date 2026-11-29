@@ -31,9 +31,10 @@
 
 ## 使用：音频文件转文字（v1.3 新增）
 
-左侧「音频转文字」→ **🎵 选择音频文件…** → 选 MP3 / WAV / FLAC / OGG 等：
+左侧「音频转文字」→ **🎵 选择音频文件…** → 选文件：
 
-1. 自动解码（内置 miniaudio，无需安装 ffmpeg；M4A / AAC / WMA 等容器若有 ffmpeg 会自动调用）；
+1. 自动解码：内置 miniaudio（wav / mp3 / flac / ogg）+ 内置 ffmpeg 兜底
+   （m4a / aac / wma，甚至 **mp4 / mkv / mov 视频自动抽音轨**），无需另行安装；
 2. 能量 VAD 按静音切成 ≤20 秒的语音段（离线可放宽段长 → 请求更少、上下文更长、更准更快）；
 3. **3 路并行**调用 ASR 转写，边转边在右侧显示，进度条实时走；
 4. 可选 AI 精校（跟随导出卡片的开关与模式）；
@@ -155,5 +156,6 @@ python main.py --selftest             # 带界面端到端 + 自动截图（含�
 - 精校用的段落音频缓存在 `%LOCALAPPDATA%\VideoSubCapture\audio_cache\`
   （约 32KB/秒语音），供深度模式整段精转；「清空」字幕会一并删除。
 - 音频导入会**替换**当前字幕列表（按钮有二次确认），导入完成后自动存 Word。
-- M4A / AAC / WMA 等容器依赖系统 ffmpeg；MP3 / WAV / FLAC / OGG 无需任何外部依赖。
+- 安装包内置 ffmpeg（约 85MB，安装后 `_internal/imageio_ffmpeg`），因此 M4A / AAC / WMA
+  与 MP4 等视频都能直接导入；若想精简体积，可自行改用绿色版 + 只留 miniaudio 支持的格式。
 - 版权：本软件及导出文稿均标注 **© 2026 BMB-LiuWD 版权所有**。
