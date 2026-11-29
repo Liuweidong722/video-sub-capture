@@ -54,20 +54,41 @@
       <p class="hint" id="deviceHint">设备未连接</p>
     </section>
 
+    <div id="taskProg" class="prog hidden">
+      <div class="prog-top">
+        <span id="taskProgText">处理中…</span>
+        <b id="taskProgPct">0%</b>
+      </div>
+      <div class="prog-bar"><i id="taskProgFill"></i></div>
+    </div>
+
     <section class="card">
-      <h3>导出字幕</h3>
-      <label class="check-row" title="导出前执行：合并断句 → 整段重转 → AI 校对错别字与标点">
+      <h3>导出文字</h3>
+      <label class="check-row" title="导出前执行：合并断句 → AI 校对错别字与标点">
         <input type="checkbox" id="polishChk" checked>
         <span>AI 精校（导出更准确）</span>
+      </label>
+      <label class="mode-row" title="快速：合并断句 + AI 校对，秒级完成；深度：再把每段原始音频重听一遍，更准但慢 2~3 倍">
+        <span>精校模式</span>
+        <select id="polishMode">
+          <option value="fast">快速（推荐）</option>
+          <option value="deep">深度（更准更慢）</option>
+        </select>
       </label>
       <div class="btn-row">
         <button class="btn export" data-fmt="txt">TXT</button>
         <button class="btn export" data-fmt="docx">DOCX</button>
         <button class="btn export" data-fmt="srt">SRT</button>
       </div>
-      <div id="polishProg" class="prog hidden"><span id="polishProgText"></span></div>
       <button class="btn ghost wide" id="btnOpenDir" style="display:none">📂 打开输出目录</button>
-      <p class="hint">TXT / DOCX 含时间戳与元信息；SRT 可直接挂到视频播放器。开启精校后导出需多等几秒。</p>
+      <p class="hint">TXT / DOCX 为<strong>纯文字</strong>（不含时间戳，自动并成段落）；SRT 保留时间轴。</p>
+    </section>
+
+    <section class="card">
+      <h3>音频转文字</h3>
+      <button class="btn primary wide" id="btnImport">🎵 选择音频文件…</button>
+      <p class="hint">支持 <strong>MP3 / WAV / M4A / FLAC / OGG</strong> 等音频，
+        也可直接选 MP4 / MKV 等视频（自动抽音轨）。转写完成后自动生成 DOCX。</p>
     </section>
 
     <section class="card" id="settingsCard">
@@ -91,6 +112,10 @@
         <button class="btn primary wide" id="btnSaveSet">保存设置</button>
       </div>
     </section>
+
+    <div class="copyright">
+      © 2026 <b>BMB-LiuWD</b> 版权所有<span class="ver" id="verText">v1.3.0</span>
+    </div>
   </aside>
 
   <main id="feed">

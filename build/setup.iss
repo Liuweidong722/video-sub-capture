@@ -1,7 +1,8 @@
 ; 网页视频字幕采集器 —— Inno Setup 安装脚本
 #define MyAppName "网页视频字幕采集器"
-#define MyAppVersion "1.0.0"
-#define MyAppPublisher "VideoSubCapture"
+#define MyAppVersion "1.3.0"
+#define MyAppPublisher "BMB-LiuWD"
+#define MyAppCopyright "© 2026 BMB-LiuWD 版权所有"
 #define MyExeName "VideoSubCapture.exe"
 #define MySrcDir "..\dist\VideoSubCapture"
 
@@ -9,9 +10,14 @@
 AppId={{7C4A9E31-5B2D-4F8A-9E61-2A8D3F0C7B12}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
+AppCopyright={#MyAppCopyright}
 VersionInfoVersion={#MyAppVersion}
 VersionInfoProductTextVersion={#MyAppVersion}
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoCopyright={#MyAppCopyright}
+VersionInfoDescription={#MyAppName} 安装程序
 DefaultDirName={localappdata}\Programs\VideoSubCapture
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest

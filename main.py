@@ -29,12 +29,44 @@ if getattr(sys, "frozen", False):
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# 控制台输出统一 UTF-8（打包后默认 GBK，打印 © 等字符会崩）
+try:
+    if sys.stdout is not None:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if sys.stderr is not None:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 from core import config as cfgmod
 from core import export as exp
 from core import polish as pol
+from core import audiofile as afmod
 from core.asr import MiMoASR, float_to_wav, resample
 from core.capture import SR, AudioCapture, list_loopback_devices
 from core.segmenter import Segmenter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+
+# 精校/导入各阶段的总体进度权重（占整条流程的百分比）
+PHASE_WEIGHT = {
+    "fast": {"merge": (0, 5), "polish": (5, 96), "split": (96, 100)},
+    "deep": {"merge": (0, 3), "retranscribe": (3, 55),
+             "polish": (55, 96), "split": (96, 100)},
+    "import": {"decode": (0, 4), "asr": (4, 62), "polish": (62, 94),
+               "export": (94, 100)},
+}
+PHASE_LABEL = {
+    "merge": "合并断句", "retranscribe": "整段精转", "polish": "AI 校对",
+    "split": "整理时间轴", "decode": "解码音频", "asr": "语音识别",
+    "export": "生成文档",
+}
+
+
+def hms(sec: float) -> str:
+    """秒 → HH:MM:SS"""
+    s = max(0, int(float(sec or 0)))
+    return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
 # ---------------------------------------------------------------- 后端
@@ -68,7 +100,10 @@ class Backend:
         self._running = False
         self._asr = None
         self._af_seq = 0                     # 音频缓存文件序号
-        self.polish_progress: dict | None = None  # 精校进度 {phase, cur, total}
+        # 统一任务进度：{kind, phase, cur, total, pct, label, text}
+        self.progress: dict | None = None
+        self._importing = False              # 音频文件转写中
+        self.import_path = ""
 
         # 悬浮控制小窗（最小化后浮出）
         self._main_win = None
@@ -121,6 +156,25 @@ class Backend:
 
     def _on_level(self, v: float):
         self.level = v
+
+    # ---------- 进度 ----------
+    def _set_progress(self, kind: str, phase: str, cur: int = 0, total: int = 1):
+        """把「阶段 + 阶段内进度」换算成整体百分比。"""
+        w = PHASE_WEIGHT.get(kind) or PHASE_WEIGHT["fast"]
+        lo, hi = w.get(phase, (0, 100))
+        total = max(1, int(total))
+        cur = max(0, min(int(cur), total))
+        pct = lo + (hi - lo) * cur / total
+        label = PHASE_LABEL.get(phase, str(phase))
+        text = label if total <= 1 else f"{label} {cur}/{total}"
+        self.progress = {"kind": kind, "phase": phase, "cur": cur,
+                         "total": total, "pct": round(pct, 1),
+                         "label": label, "text": text,
+                         "started": (self.progress or {}).get("started")
+                         or time.time()}
+
+    def _clear_progress(self):
+        self.progress = None
 
     def _elapsed(self) -> float:
         pos = self.capture.sample_pos if self.capture is not None else 0
@@ -351,6 +405,8 @@ class Backend:
                             v = max(11, min(40, int(v)))
                         elif k == "ui_theme":
                             v = "light" if str(v) == "light" else "dark"
+                        elif k == "polish_mode":
+                            v = "deep" if str(v) == "deep" else "fast"
                     except Exception:
                         continue
                     if k not in ui_keys and self.cfg.get(k) != v:
@@ -385,8 +441,12 @@ class Backend:
                 "model": self.cfg.get("model", ""),
                 "events": self.events,
                 "has_key": bool((self.cfg.get("api_key") or "").strip()),
-                "polish_progress": self.polish_progress,
+                "progress": self.progress,
+                "importing": self._importing,
                 "polish_on": bool(self.cfg.get("polish_on_export", True)),
+                "polish_mode": self.cfg.get("polish_mode", "fast"),
+                "copyright": cfgmod.APP_COPYRIGHT,
+                "app_version": cfgmod.APP_VERSION,
             }
             self.events = []
             if changed:
@@ -496,6 +556,7 @@ class Backend:
             meta["elapsed"] = self._elapsed()
             meta["model"] = self.cfg.get("model", "")
             meta["subs"] = subs
+            meta["title"] = "网页视频字幕"
             out_dir = self.cfg.get("output_dir") or str(Path.home() / "Documents")
 
         name = f"字幕_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{fmt}"
@@ -518,19 +579,23 @@ class Backend:
         if not path:
             return {"ok": False, "msg": "已取消导出"}
 
-        # —— 精校管线：合并断句 → 整段精转 → LLM 校对 ——
+        # —— 精校管线：合并断句 →（深度：整段精转）→ LLM 校对 ——
         polished_used = False
+        mode = str(self.cfg.get("polish_mode") or "fast").lower()
+        if mode not in ("fast", "deep"):
+            mode = "fast"
         if polish:
             try:
-                self.polish_progress = {"phase": "merge", "cur": 0, "total": 1}
+                self._set_progress(mode, "merge", 0, 1)
 
                 def _prog(phase, cur, total):
-                    self.polish_progress = {"phase": phase,
-                                             "cur": int(cur), "total": int(total)}
+                    self._set_progress(mode, phase, cur, total)
 
                 asr = self._asr or MiMoASR(self.cfg)
+                workers = 6 if mode == "fast" else 3
                 subs2 = pol.polish_pipeline(subs, self.cfg, self.audio_cache,
-                                            asr=asr, progress=_prog)
+                                            asr=asr, progress=_prog,
+                                            mode=mode, workers=workers)
                 if subs2 and len(subs2) >= max(1, len(subs) // 3):
                     subs = subs2
                     polished_used = True
@@ -539,17 +604,20 @@ class Backend:
             except Exception as e:
                 self._push_event("warn", f"精校未生效，已按原文导出：{e}")
             finally:
-                self.polish_progress = None
+                self._clear_progress()
 
         try:
+            self._set_progress("import", "export", 0, 1)
             if fmt == "txt":
-                exp.export_txt(subs, meta, path)
+                exp.export_txt(subs, meta, path)      # 纯文字，无时间戳
             elif fmt == "docx":
-                exp.export_docx(subs, meta, path)
+                exp.export_docx(subs, meta, path)     # 纯文字，无时间戳
             else:
-                exp.export_srt(subs, path)
+                exp.export_srt(subs, path)            # SRT 保留时间轴
         except Exception as e:
             return {"ok": False, "msg": f"导出失败：{e}"}
+        finally:
+            self._clear_progress()
 
         with self.lock:
             self.cfg["output_dir"] = str(Path(path).parent)
@@ -558,6 +626,168 @@ class Backend:
         msg = f"已导出{tag}：{path}" if dialog_used else f"已导出{tag}（保存对话框不可用，已存到默认目录）：{path}"
         self._push_event("ok", msg)
         return {"ok": True, "msg": msg, "path": path, "polished": polished_used}
+
+    # ---------- 音频文件转文字 ----------
+    def import_audio(self):
+        """选择音频文件 → 后台转写 → 自动生成 DOCX。"""
+        if self._running:
+            return {"ok": False, "msg": "采集进行中，请先停止采集"}
+        if self._importing:
+            return {"ok": False, "msg": "已有音频正在转写，请稍候"}
+        if not (self.cfg.get("api_key") or "").strip():
+            return {"ok": False, "msg": "请先在「设置」中填写 API Key"}
+
+        out_dir = self.cfg.get("output_dir") or str(Path.home() / "Documents")
+        try:
+            import webview
+            res = webview.create_file_dialog(
+                webview.OPEN_DIALOG, directory=out_dir,
+                allow_multiple=False, file_types=afmod.DIALOG_TYPES)
+        except Exception as e:
+            return {"ok": False, "msg": f"打开文件对话框失败：{e}"}
+        if not res:
+            return {"ok": False, "msg": "已取消"}
+        path = str(res[0] if isinstance(res, (list, tuple)) else res)
+        if not path:
+            return {"ok": False, "msg": "已取消"}
+        return self.start_import(path)
+
+    def start_import(self, path: str):
+        """后台开始转写指定音频文件（不弹对话框，供自测/命令行复用）。"""
+        if self._importing:
+            return {"ok": False, "msg": "已有音频正在转写，请稍候"}
+        if not Path(path).exists():
+            return {"ok": False, "msg": f"文件不存在：{path}"}
+        self._importing = True
+        self.import_path = path
+        threading.Thread(target=self._import_worker, args=(path,),
+                         daemon=True, name="audio-import").start()
+        return {"ok": True, "msg": f"开始转写：{Path(path).name}",
+                "path": path}
+
+    def _import_worker(self, path: str):
+        t_start = time.time()
+        good = False
+        try:
+            with self.lock:
+                self.subs = []
+                self.partial = None
+                self.version += 1
+                self.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                self.meta = {"started_at": self.started_at,
+                             "device": "音频文件",
+                             "source": Path(path).name,
+                             "model": self.cfg.get("model", "")}
+
+            # 1) 解码
+            self._set_progress("import", "decode", 0, 1)
+            x, sr = afmod.decode_audio(path)
+            dur = len(x) / float(sr or 1)
+            self._push_event("info", f"已读入音频 {hms(dur)}，开始分段转写…")
+
+            # 2) 分段（离线：单段最长 20 秒，请求更少更准）
+            segs = afmod.split_file(
+                x, sr, max_sec=20.0, tail_sec=0.5,
+                sensitivity=float(self.cfg.get("sensitivity", 1.0) or 1.0))
+            if not segs:
+                self._push_event("warn", "未检测到人声，已按整段兜底转写")
+                segs = [{"start": 0.0, "end": round(dur, 3), "audio": x}]
+
+            asr = MiMoASR(self.cfg)
+            total = len(segs)
+            self._set_progress("import", "asr", 0, total)
+
+            # 3) 并行转写（3 路），按原顺序落表，边转边显示
+            results = {}
+            next_show = 0
+            done = 0
+
+            def job(k):
+                try:
+                    return k, asr.transcribe(afmod.wav_bytes(segs[k]["audio"]),
+                                             prompt="")
+                except Exception:
+                    return k, ""
+
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                futs = [ex.submit(job, k) for k in range(total)]
+                for fut in as_completed(futs):
+                    try:
+                        k, txt = fut.result()
+                    except Exception:
+                        k, txt = -1, ""
+                    done += 1
+                    if 0 <= k < total:
+                        results[k] = (txt or "").strip()
+                    # 按序追加（保证列表顺序与音频一致）
+                    while next_show in results:
+                        t = results[next_show]
+                        if t:
+                            with self.lock:
+                                self.subs.append(
+                                    {"start": round(segs[next_show]["start"], 3),
+                                     "end": round(segs[next_show]["end"], 3),
+                                     "text": t})
+                                self.version += 1
+                        next_show += 1
+                    self._set_progress("import", "asr", done, total)
+
+            with self.lock:
+                subs = list(self.subs)
+            if not subs:
+                self._push_event("error", "没有识别到任何文字，请确认音频中有清晰人声")
+                return
+
+            # 4) 精校
+            if bool(self.cfg.get("polish_on_export", True)):
+                mode = str(self.cfg.get("polish_mode") or "fast").lower()
+                if mode not in ("fast", "deep"):
+                    mode = "fast"
+                self._set_progress("import", "polish", 0, 1)
+                try:
+                    subs2 = pol.polish_pipeline(
+                        subs, self.cfg, self.audio_cache, asr=asr, mode=mode,
+                        workers=4,
+                        progress=lambda p, c, t: self._set_progress("import", p, c, t))
+                    if subs2 and len(subs2) >= max(1, len(subs) // 3):
+                        subs = subs2
+                        with self.lock:
+                            self.subs = subs
+                            self.version += 1
+                except Exception as e:
+                    self._push_event("warn", f"精校跳过：{e}")
+
+            # 5) 导出 DOCX（自动存到输出目录，无需二次确认）
+            self._set_progress("import", "export", 0, 1)
+            out_dir = Path(self.cfg.get("output_dir")
+                           or (Path.home() / "Documents"))
+            try:
+                out_dir.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+            stem = Path(path).stem[:40]
+            out = out_dir / f"音频转文字_{stem}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.docx"
+            meta = {"device": "音频文件", "source": Path(path).name,
+                    "model": self.cfg.get("model", ""),
+                    "elapsed": dur, "subs": subs,
+                    "title": f"音频转文字稿 · {stem}"}
+            exp.export_docx(subs, meta, str(out))
+
+            with self.lock:
+                self.meta.update({"elapsed": dur, "subs": subs})
+                self.cfg["output_dir"] = str(out_dir)
+                cfgmod.save(self.cfg)
+            cfgmod.save_session(self.subs, self.meta)
+            good = True
+            self._push_event(
+                "ok", f"已生成 Word（{hms(time.time() - t_start)}）：{out}")
+        except Exception as e:
+            self._push_event("error", f"音频转写失败：{e}")
+        finally:
+            self._importing = False
+            self._clear_progress()
+            if not good:
+                self._push_event("info", "音频转写未完成")
 
     def open_folder(self, path: str):
         try:
@@ -611,6 +841,35 @@ def test_pipeline() -> int:
     print(json.dumps({"ok": ok, "device": b.device_name, "subs": subs},
                      ensure_ascii=False, indent=2))
     return 0 if ok else 1
+
+
+def test_audio(path: str = "") -> int:
+    """音频文件转文字端到端测试（无界面）。"""
+    b = Backend(restore=False)
+    path = path or make_test_wav()
+    print("[1/3] 导入音频：" + path, flush=True)
+    r = b.start_import(path)
+    print("      ", r, flush=True)
+    if not r.get("ok"):
+        print(json.dumps({"ok": False, "reason": r}, ensure_ascii=False), flush=True)
+        return 1
+    t_end = time.time() + 300
+    while b._importing and time.time() < t_end:
+        time.sleep(0.3)
+    out = {"ok": False, "subs": b.subs[:5], "count": len(b.subs)}
+    out_dir = Path(b.cfg.get("output_dir") or (Path.home() / "Documents"))
+    docs = sorted(out_dir.glob("音频转文字_*.docx"), key=lambda p: p.stat().st_mtime)
+    if docs:
+        out["docx"] = str(docs[-1])
+        from docx import Document
+        txt = "\n".join(p.text for p in Document(str(docs[-1])).paragraphs)
+        out["head"] = txt[:300]
+        out["no_ts"] = "→" not in txt
+        out["copyright"] = "BMB-LiuWD" in txt
+    out["ok"] = bool(b.subs) and out.get("no_ts") and out.get("copyright")
+    print("[2/3] 转写完成：" + json.dumps(out, ensure_ascii=False, indent=2)[:1600],
+          flush=True)
+    return 0 if out["ok"] else 1
 
 
 def run_gui(backend: Backend, selftest: bool = False) -> int:
@@ -706,11 +965,70 @@ def run_gui(backend: Backend, selftest: bool = False) -> int:
                 res["mini_err"] = repr(e)
             backend.stop()
             want_theme = "light" if backend.cfg.get("ui_theme") == "light" else "dark"
+
+            # —— 音频文件转写自测：WAV/MP3 → 文字 → DOCX（无时间戳 + 版权）——
+            try:
+                # 进度条渲染探针（直接驱动前端进度组件，验证 DOM 与百分比）
+                try:
+                    res["ui_probe"] = win.evaluate_js(
+                        "(function(){"
+                        "var hasBtns = !!document.getElementById('btnImport')"
+                        " && !!document.getElementById('polishMode');"
+                        "renderProg({kind:'polish', text:'AI 校对 3/6', pct:52});"
+                        "var box=document.getElementById('taskProg');"
+                        "var r={btns:hasBtns,"
+                        " hidden: box.classList.contains('hidden'),"
+                        " width: document.getElementById('taskProgFill').style.width,"
+                        " pct: document.getElementById('taskProgPct').textContent,"
+                        " text: document.getElementById('taskProgText').textContent,"
+                        " copy: (document.querySelector('.copyright')||{}).textContent};"
+                        "renderProg(null);"
+                        "return r;})()")
+                except Exception as e:
+                    res["ui_probe_err"] = repr(e)
+
+                res["import_start"] = backend.start_import(make_test_wav())
+                best_prog, shot_done = None, False
+                t_end = time.time() + 180
+                while backend._importing and time.time() < t_end:
+                    try:
+                        d = win.evaluate_js("window.__diag ? window.__diag() : null") or {}
+                        pg = d.get("prog")
+                        if pg:
+                            best_prog = pg
+                            if not shot_done:
+                                from PIL import ImageGrab
+                                ImageGrab.grab(all_screens=True).save(
+                                    ROOT / "selftest_prog.png")
+                                shot_done = True
+                    except Exception:
+                        pass
+                    time.sleep(0.3)
+                res["import_prog"] = best_prog
+                res["import_subs"] = [s["text"] for s in backend.subs][:3]
+                out_dir = Path(backend.cfg.get("output_dir")
+                               or (Path.home() / "Documents"))
+                docs = sorted(out_dir.glob("音频转文字_*.docx"),
+                              key=lambda p: p.stat().st_mtime)
+                if docs:
+                    res["import_docx"] = str(docs[-1])
+                    from docx import Document
+                    txt = "\n".join(p.text for p in Document(str(docs[-1])).paragraphs)
+                    res["import_docx_head"] = txt[:200]
+                    res["docx_no_ts"] = "→" not in txt
+                    res["docx_copy"] = "BMB-LiuWD" in txt
+            except Exception as e:
+                res["import_err"] = repr(e)
+
             ok = (res.get("start", {}).get("ok") and
                   (res.get("diag2") or {}).get("loaded") and
                   len(res["subs"]) > 0 and
                   (res.get("mini") or {}).get("loaded") and
-                  (res.get("mini") or {}).get("theme") == want_theme)
+                  (res.get("mini") or {}).get("theme") == want_theme and
+                  len(res.get("import_subs") or []) > 0 and
+                  res.get("docx_no_ts") and res.get("docx_copy") and
+                  (res.get("ui_probe") or {}).get("btns") and
+                  (res.get("ui_probe") or {}).get("width") == "52%")
             res["ok"] = bool(ok)
             exit_code["v"] = 0 if ok else 1
             print("SELFTEST_RESULT=" + json.dumps(res, ensure_ascii=False, default=str),
@@ -738,11 +1056,15 @@ def run_gui(backend: Backend, selftest: bool = False) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="网页视频字幕采集器")
     ap.add_argument("--test-pipeline", action="store_true", help="无界面端到端自测")
+    ap.add_argument("--test-audio", nargs="?", const="", default=None,
+                    help="音频文件转文字测试（可给音频路径，默认用合成语音）")
     ap.add_argument("--selftest", action="store_true", help="图形界面端到端自测")
     args = ap.parse_args()
 
     if args.test_pipeline:
         return test_pipeline()
+    if args.test_audio is not None:
+        return test_audio(args.test_audio)
     backend = Backend(restore=True)
     return run_gui(backend, selftest=args.selftest)
 

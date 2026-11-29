@@ -66,7 +66,8 @@ body {
 }
 #bar button { cursor: pointer; }
 #bar .logo { font-size: 13px; }
-#bar .t { font-size: 12px; font-weight: 600; letter-spacing: .5px; flex: 1; }
+#bar .t { font-size: 12px; font-weight: 600; letter-spacing: .5px; flex: 1; display: flex; align-items: baseline; gap: 6px; }
+#bar .t .cr { font-size: 9px; font-weight: 400; letter-spacing: 0; color: var(--muted); opacity: .85; }
 #bar button {
   width: 24px; height: 22px;
   border: none; border-radius: 5px;
@@ -136,7 +137,7 @@ body {
 <body>
 <div id="bar" class="pywebview-drag-region">
   <span class="logo">🎙</span>
-  <span class="t">悬浮控制</span>
+  <span class="t">悬浮控制<span class="cr">BMB-LiuWD</span></span>
   <button id="btnBack" title="返回主界面" onmousedown="event.stopPropagation()">▢</button>
   <button id="btnHide" title="隐藏小窗" onmousedown="event.stopPropagation()">—</button>
   <button id="btnClose" class="close" title="隐藏小窗" onmousedown="event.stopPropagation()">×</button>

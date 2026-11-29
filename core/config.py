@@ -6,7 +6,8 @@ from pathlib import Path
 
 APP_NAME = "VideoSubCapture"
 APP_TITLE = "网页视频字幕采集器"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
+APP_COPYRIGHT = "© 2026 BMB-LiuWD 版权所有"
 
 DEFAULTS = {
     "base_url": "https://token-plan-cn.xiaomimimo.com/v1",
@@ -17,7 +18,8 @@ DEFAULTS = {
     "max_segment_sec": 8.0,     # 单段最大长度（秒）
     "tail_silence_sec": 0.6,    # 判定一句话结束的尾部静音（秒）
     "output_dir": "",           # 上次导出目录
-    "polish_on_export": True,   # 导出前 AI 精校（合并断句+整段精转+LLM校对）
+    "polish_on_export": True,   # 导出前 AI 精校
+    "polish_mode": "fast",      # fast 快速（秒级）/ deep 深度（整段重转，更准更慢）
     "polish_model": "mimo-v2.6-pro",  # 精校用的对话模型
     "ui_theme": "dark",         # dark / light 昼夜模式
     "ui_font_size": 17,         # 字幕正文字号（px）

@@ -1,11 +1,16 @@
 # -*- coding: utf-8 -*-
 """导出精校管线（只在导出时执行，不影响实时显示）
 
-三级管线，逐级提升最终文字准确率：
-  1. 合并断句：把时间相邻的碎段合并为自然段落（解决 8 秒强制切分把句子切断的问题）
-  2. 整段精转：把段内原始音频拼接后带上下文 prompt 整段重新转写
-     （更长上下文 + temperature=0 → 识别率显著高于逐小段流式转写）
-  3. LLM 精校：mimo-v2.6-pro 修正同音字错别字、补标点、按语义断句
+按模式分两档，兼顾准确率与速度：
+
+  fast（快速，默认）——1 次 LLM 往返/千字，通常 2~5 秒
+    1. 合并断句：把时间相邻的碎段合并为自然段落
+    2. LLM 精校：修正同音字错别字、补标点、按语义断句（多批次并行）
+
+  deep（深度）——额外把段内原始音频拼接后整段重转，更准但更慢
+    1. 合并断句
+    2. 整段精转：段内音频拼接 + 上下文 prompt 重转（3 路并行）
+    3. LLM 精校（4 路并行）
 
 最后按标点切句、按字数比例把合并段时间回分配到每句 → 句子级字幕。
 任何一级失败自动降级，保证「不劣于原文本」。
@@ -14,6 +19,7 @@ import re
 import wave
 import io
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import requests
@@ -184,17 +190,26 @@ POLISH_SYSTEM = (
 )
 
 
-def _chat(cfg: dict, prompt: str, timeout=90) -> str:
+def _chat(cfg: dict, prompt: str, timeout=75) -> str:
     url = (cfg.get("base_url") or "").rstrip("/") + "/chat/completions"
     payload = {
         "model": cfg.get("polish_model") or "mimo-v2.6-pro",
         "messages": [{"role": "user", "content": POLISH_SYSTEM + "\n\n待校对：\n" + prompt}],
         "temperature": 0,
+        # 校对不需要「思考」：实测同一批 13s → 2s，输出质量一致
+        "thinking": {"type": "disabled"},
     }
-    r = requests.post(url,
-                      headers={"Authorization": "Bearer " + (cfg.get("api_key") or ""),
-                               "Content-Type": "application/json"},
-                      json=payload, timeout=timeout)
+    headers = {"Authorization": "Bearer " + (cfg.get("api_key") or ""),
+               "Content-Type": "application/json"}
+
+    def post(p):
+        return requests.post(url, headers=headers, json=p, timeout=timeout)
+
+    r = post(payload)
+    if r.status_code in (400, 415, 422):
+        # 网关不认 thinking 字段 → 去掉重试一次
+        payload.pop("thinking", None)
+        r = post(payload)
     if r.status_code >= 400:
         raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
     return (r.json()["choices"][0]["message"].get("content") or "")
@@ -216,35 +231,101 @@ def _polish_batch(lines: list, cfg: dict) -> list | None:
     return got
 
 
-def polish_texts(texts: list, cfg: dict, progress=None) -> list:
-    """批量校对一批文本（按 ~600 字攒批）。返回同长度列表，失败处保留原文。"""
-    out = list(texts)
-    batch, idx = [], []
-    limit = 600
-
-    def flush():
-        if not batch:
-            return
-        res = _polish_batch(batch, cfg)
-        if res:
-            for k, v in zip(idx, res):
-                out[k] = v
-        batch.clear()
-        idx.clear()
-
+def _make_batches(texts: list, limit: int = 900) -> list:
+    """按累计字数攒批，返回 [(行号列表, 行文本列表), ...]"""
+    batches, idx, lines, size = [], [], [], 0
     for i, t in enumerate(texts):
         if not t or not t.strip():
             continue
-        batch.append(t.strip())
+        t = t.strip()
+        if idx and size + len(t) > limit:
+            batches.append((idx, lines))
+            idx, lines, size = [], [], 0
         idx.append(i)
-        if sum(len(x) for x in batch) >= limit:
-            flush()
+        lines.append(t)
+        size += len(t)
+    if idx:
+        batches.append((idx, lines))
+    return batches
+
+
+def polish_texts(texts: list, cfg: dict, progress=None,
+                 workers: int = 4, limit: int = 900) -> list:
+    """批量校对（多批次并行 HTTP）。
+
+    progress: callable(done_lines, total_lines) —— 每完成一批回调一次
+    返回同长度列表，失败处保留原文。
+    """
+    out = list(texts)
+    batches = _make_batches(texts, limit)
+    if not batches:
+        if progress:
+            try:
+                progress(1, 1)
+            except Exception:
+                pass
+        return out
+
+    total = sum(len(lines) for _, lines in batches)
+    done = 0
+    n_workers = max(1, min(workers, len(batches)))
+    with ThreadPoolExecutor(max_workers=n_workers) as ex:
+        futs = {}
+        for idxs, lines in batches:
+            futs[ex.submit(_polish_batch, lines, cfg)] = (idxs, lines)
+        for fut in as_completed(futs):
+            idxs, lines = futs[fut]
+            try:
+                res = fut.result()
+            except Exception:
+                res = None
+            if res:
+                for k, v in zip(idxs, res):
+                    out[k] = v
+            done += len(lines)
             if progress:
-                progress()
-    flush()
-    if progress:
-        progress()
+                try:
+                    progress(done, total)
+                except Exception:
+                    pass
     return out
+
+
+def retranscribe_groups(groups: list, asr, cache_dir, workers: int = 3,
+                        report=None) -> list:
+    """整段精转（多路并行）。上下文 prompt 取自上一组的原始文本，无顺序依赖。
+
+    返回与 groups 等长的文本列表；单组失败时该位置为空串（由调用方回退原文）。
+    """
+    n = len(groups)
+    texts = [""] * n
+    if not n:
+        return texts
+    origs = ["".join(it.get("text") or "" for it in g["items"]).strip()
+             for g in groups]
+
+    def job(i):
+        prompt = origs[i - 1][-60:] if i > 0 else ""
+        try:
+            return i, retranscribe_group(groups[i], asr, cache_dir, prompt=prompt)
+        except Exception:
+            return i, None
+
+    done = 0
+    n_workers = max(1, min(workers, n))
+    with ThreadPoolExecutor(max_workers=n_workers) as ex:
+        futs = [ex.submit(job, i) for i in range(n)]
+        for fut in as_completed(futs):
+            try:
+                i, new = fut.result()
+            except Exception:
+                i, new = -1, None
+            if 0 <= i < n:
+                texts[i] = new or ""
+            done += 1
+            if report:
+                report(done, n)
+    return texts
 
 
 # ---------------------------------------------------------------- 主管线
@@ -260,9 +341,12 @@ def _similarity(a: str, b: str) -> float:
     return len(ga & gb) / len(ga | gb)
 
 
-def polish_pipeline(subs: list, cfg: dict, cache_dir, asr=None, progress=None) -> list:
+def polish_pipeline(subs: list, cfg: dict, cache_dir, asr=None, progress=None,
+                    mode: str = "fast", workers: int = 4) -> list:
     """完整精校管线。任何失败自动降级，绝不劣于输入。
 
+    mode: "fast" 只做 合并 + LLM 校对（默认，秒级）
+          "deep" 额外做整段重转（更准，耗时约 2~3 倍）
     progress: callable(phase:str, cur:int, total:int)
     """
     def report(phase, cur, total):
@@ -275,6 +359,8 @@ def polish_pipeline(subs: list, cfg: dict, cache_dir, asr=None, progress=None) -
     if not subs:
         return []
 
+    deep = str(mode).lower() == "deep"
+
     # 级1 合并
     report("merge", 0, 1)
     groups = merge_groups(subs)
@@ -282,40 +368,29 @@ def polish_pipeline(subs: list, cfg: dict, cache_dir, asr=None, progress=None) -
     if not groups:
         return list(subs)
 
-    # 级2 整段精转（带上下文 prompt：上一组结尾 60 字）
-    texts = []
-    n_audio = sum(1 for g in groups if all(it.get("af") for it in g["items"]))
-    if asr is not None and n_audio and cache_dir:
-        last_tail = ""
-        for i, g in enumerate(groups):
-            report("retranscribe", i, len(groups))
-            orig = "".join(it.get("text") or "" for it in g["items"]).strip()
-            new = None
-            try:
-                new = retranscribe_group(g, asr, cache_dir, prompt=last_tail)
-            except Exception:
-                new = None
-            # 保护：精转结果与原文差异过大（相似度过低）→ 视为跑偏，用原文
-            if new and orig and _similarity(new, orig) < 0.45:
-                new = None
-            txt = (new or orig).strip()
-            texts.append(txt)
-            if txt:
-                last_tail = (last_tail + txt)[-60:]
-    else:
-        texts = ["".join(it.get("text") or "" for it in g["items"]).strip()
-                 for g in groups]
+    texts = ["".join(it.get("text") or "" for it in g["items"]).strip()
+             for g in groups]
+
+    # 级2 整段精转（仅深度模式）
+    if deep and asr is not None and cache_dir:
+        usable = sum(1 for g in groups if all(it.get("af") for it in g["items"]))
+        if usable:
+            new_texts = retranscribe_groups(
+                groups, asr, cache_dir, workers=3,
+                report=lambda d, t: report("retranscribe", d, t))
+            for i, (new, orig) in enumerate(zip(new_texts, texts)):
+                # 保护：精转结果与原文差异过大（相似度过低）→ 视为跑偏，用原文
+                if new and orig and _similarity(new, orig) < 0.45:
+                    continue
+                if new:
+                    texts[i] = new.strip()
 
     # 级3 LLM 精校
     report("polish", 0, len(texts))
-
-    def tick():
-        # 进度粗粒度推进（批次完成）
-        tick.n = getattr(tick, "n", 0) + 1
-        report("polish", min(tick.n, len(texts)), len(texts))
-
     try:
-        texts = polish_texts(texts, cfg, progress=tick if len(texts) > 3 else None)
+        texts = polish_texts(texts, cfg,
+                             progress=lambda d, t: report("polish", d, t),
+                             workers=workers)
     except Exception:
         pass  # 保留重转文本
     report("polish", len(texts), len(texts))

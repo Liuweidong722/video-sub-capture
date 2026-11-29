@@ -26,6 +26,26 @@ def run(cmd, **kw):
     return r
 
 
+def sync_version():
+    """把 core/config.py 的 APP_VERSION 同步到 setup.iss，避免版本号写死不一致。"""
+    import re
+    try:
+        cfg = (ROOT / "core" / "config.py").read_text(encoding="utf-8")
+        m = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', cfg)
+        if not m:
+            return
+        ver = m.group(1)
+        iss = BUILD / "setup.iss"
+        s = iss.read_text(encoding="utf-8")
+        s2 = re.sub(r'#define MyAppVersion "[^"]*"',
+                    f'#define MyAppVersion "{ver}"', s)
+        if s2 != s:
+            iss.write_text(s2, encoding="utf-8")
+        print(f"    setup.iss 版本号 = {ver}", flush=True)
+    except Exception as e:
+        print(f"    版本号同步跳过：{e}", flush=True)
+
+
 def main():
     ts = time.strftime("%Y%m%d_%H%M%S")
     tmp = Path(os.environ.get("TEMP", ".")) / f"vsc_build_{ts}"
@@ -51,6 +71,7 @@ def main():
     print(f"    dist/VideoSubCapture  total = {size/1024/1024:.1f} MB", flush=True)
 
     print("[3/3] Inno Setup 编译安装包", flush=True)
+    sync_version()
     run([ISCC, str(BUILD / "setup.iss")], cwd=str(BUILD))
 
     setup = ROOT / "dist" / "VideoSubCapture-Setup.exe"

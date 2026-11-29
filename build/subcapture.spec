@@ -13,7 +13,8 @@ datas = [
     (os.path.join(root, "ui", "app.js"), "ui"),
 ]
 binaries = []
-hiddenimports = []
+# miniaudio 内部以 C 扩展 `_miniaudio` 实现，PyInstaller 静态分析可能漏掉
+hiddenimports = ["miniaudio", "_miniaudio"]
 
 # soundcard 无官方钩子，平台模块可能被动态导入，手动收集
 for pkg in ("soundcard",):

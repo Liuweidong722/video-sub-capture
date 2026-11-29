@@ -29,3 +29,13 @@ Thumbs.db
 # 测试临时产物
 setup_debug.log
 vsc_*.txt
+
+# 本地测试临时产物（不入库）
+_t.*
+_t_out.*
+*.log
+selftest_mini.png
+selftest_mini2.png
+selftest_light_mini.png
+selftest_prog.png
+mini_crop*.png

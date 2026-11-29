@@ -110,6 +110,21 @@ const PILL = {
   idle: "未运行", running: "采集中", paused: "已暂停", error: "出错",
 };
 
+/* ---------- 任务进度条（精校 / 音频转写 共用） ---------- */
+function renderProg(p) {
+  const box = $("taskProg");
+  if (!box) return;
+  const on = !!(p && (p.active !== false));
+  box.classList.toggle("hidden", !on);
+  if (!on) return;
+  const head = p.kind === "import" ? "音频转写" : "AI 精校";
+  const txt = `${head} · ${p.text || p.label || "处理中"}`;
+  const pct = Math.max(0, Math.min(100, Number(p.pct) || 0));
+  $("taskProgText").textContent = txt;
+  $("taskProgPct").textContent = Math.round(pct) + "%";
+  $("taskProgFill").style.width = pct + "%";
+}
+
 function applyState(st) {
   // 字幕增量
   if (st.subs) {
@@ -165,20 +180,14 @@ function applyState(st) {
     st.events.forEach((e) => toast(e.msg, e.type === "ok" ? "ok" : e.type === "error" ? "err" : "info"));
   }
 
-  // AI 精校进度
-  const pp = $("polishProg");
-  if (st.polish_progress) {
-    const p = st.polish_progress;
-    const PHASE = {
-      merge: "合并断句", retranscribe: "整段精转",
-      polish: "AI 校对", split: "切分时间轴",
-    };
-    const label = PHASE[p.phase] || p.phase;
-    const pct = p.total ? Math.round((p.cur / p.total) * 100) : 0;
-    $("polishProgText").textContent = `AI 精校中：${label} ${p.cur}/${p.total}（${pct}%）`;
-    pp.classList.remove("hidden");
-  } else {
-    pp.classList.add("hidden");
+  // 任务进度（AI 精校 / 音频转写），统一渲染到侧栏顶部进度条
+  const pg = st.progress || null;
+  window.__lastProg = pg;
+  renderProg(pg);
+
+  if (st.app_version) {
+    const v = "v" + st.app_version;
+    if ($("verText") && $("verText").textContent !== v) $("verText").textContent = v;
   }
 
   if (!st.has_key && !localStorage.getItem("vsc_keywarned")) {
@@ -228,6 +237,7 @@ async function loadSettings() {
     $("setTail").value = s.tail_silence_sec || 0.6;
     $("setPolishModel").value = s.polish_model || "mimo-v2.6-pro";
     $("polishChk").checked = s.polish_on_export !== false;
+    $("polishMode").value = s.polish_mode === "deep" ? "deep" : "fast";
     // 主题 / 字号：以配置为准，localStorage 仅作首屏快显
     applyTheme(s.ui_theme || localStorage.getItem("vsc_theme") || "dark", false);
     applyFont(s.ui_font_size || localStorage.getItem("vsc_font") || 17, false);
@@ -302,11 +312,44 @@ function bind() {
         toast("导出异常：" + e, "err");
       } finally {
         btns.forEach((x) => (x.disabled = false));
-        $("polishProg").classList.add("hidden");
+        $("taskProg").classList.add("hidden");
       }
     };
   });
   $("btnOpenDir").onclick = () => api.open_folder(lastPath);
+
+  /* —— 音频文件转文字 —— */
+  let importArmed = false;
+  const resetImportBtn = () => {
+    importArmed = false;
+    $("btnImport").textContent = "🎵 选择音频文件…";
+  };
+  $("btnImport").onclick = async () => {
+    if (subs.length && !importArmed) {
+      importArmed = true;
+      $("btnImport").textContent = "⚠ 再点一次：清空现有字幕并转写";
+      setTimeout(resetImportBtn, 4500);
+      return;
+    }
+    resetImportBtn();
+    try {
+      const r = await api.import_audio();
+      toast(r.msg, r.ok ? "ok" : "err");
+      if (r.ok) { autoFollow = true; lastPath = r.path || lastPath; }
+    } catch (e) {
+      toast("音频转写异常：" + e, "err");
+    }
+  };
+
+  /* —— 精校模式 —— */
+  $("polishMode").onchange = async () => {
+    const v = $("polishMode").value;
+    try {
+      await api.update_settings({ polish_mode: v });
+      toast(v === "deep" ? "已切换为深度精校（更准，耗时约 2~3 倍）"
+                         : "已切换为快速精校（秒级）", "ok");
+    } catch (e) { errs.push("mode:" + e); }
+  };
 
   $("polishChk").onchange = async () => {
     try {
@@ -358,6 +401,7 @@ window.__diag = () => ({
   rendered,
   count: subs.length,
   status: lastStatus,
+  prog: (window.__lastProg || null),
   errs: errs.slice(-5),
 });
 
