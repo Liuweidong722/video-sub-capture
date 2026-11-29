@@ -56,8 +56,12 @@ class MiMoASR:
         return {"Authorization": "Bearer " + self.api_key,
                 "Content-Type": "application/json"}
 
-    def _payload(self, wav_bytes: bytes, stream: bool):
+    def _payload(self, wav_bytes: bytes, stream: bool, prompt: str = ""):
         b64 = base64.b64encode(wav_bytes).decode("ascii")
+        opts = {"language": self.language}
+        if prompt:
+            # 上下文偏置：用前文提示专有名词/惯用表达，提升整段精转准确率
+            opts["prompt"] = prompt[-200:]
         return {
             "model": self.model,
             "messages": [{
@@ -67,17 +71,17 @@ class MiMoASR:
                     "input_audio": {"data": f"data:audio/wav;base64,{b64}"}
                 }]
             }],
-            "asr_options": {"language": self.language},
+            "asr_options": opts,
             "stream": stream,
         }
 
-    def transcribe(self, wav_bytes: bytes) -> str:
-        """非流式转写（带一次重试）。"""
+    def transcribe(self, wav_bytes: bytes, prompt: str = "") -> str:
+        """非流式转写（带一次重试）。prompt 为可选上下文偏置文本。"""
         last = None
         for attempt in range(2):
             try:
                 r = requests.post(self.endpoint, headers=self._headers(),
-                                  json=self._payload(wav_bytes, False),
+                                  json=self._payload(wav_bytes, False, prompt),
                                   timeout=TIMEOUT)
                 if r.status_code >= 400:
                     raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")

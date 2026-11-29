@@ -137,6 +137,22 @@ function applyState(st) {
     st.events.forEach((e) => toast(e.msg, e.type === "ok" ? "ok" : e.type === "error" ? "err" : "info"));
   }
 
+  // AI 精校进度
+  const pp = $("polishProg");
+  if (st.polish_progress) {
+    const p = st.polish_progress;
+    const PHASE = {
+      merge: "合并断句", retranscribe: "整段精转",
+      polish: "AI 校对", split: "切分时间轴",
+    };
+    const label = PHASE[p.phase] || p.phase;
+    const pct = p.total ? Math.round((p.cur / p.total) * 100) : 0;
+    $("polishProgText").textContent = `AI 精校中：${label} ${p.cur}/${p.total}（${pct}%）`;
+    pp.classList.remove("hidden");
+  } else {
+    pp.classList.add("hidden");
+  }
+
   if (!st.has_key && !localStorage.getItem("vsc_keywarned")) {
     localStorage.setItem("vsc_keywarned", "1");
     openSettings();
@@ -182,6 +198,8 @@ async function loadSettings() {
     $("sensVal").textContent = Number(s.sensitivity || 1.0).toFixed(1);
     $("setMaxSeg").value = s.max_segment_sec || 8;
     $("setTail").value = s.tail_silence_sec || 0.6;
+    $("setPolishModel").value = s.polish_model || "mimo-v2.6-pro";
+    $("polishChk").checked = s.polish_on_export !== false;
     if (s.output_dir) lastPath = s.output_dir + "\\x";
   } catch (e) { errs.push("set:" + e); }
 }
@@ -226,12 +244,29 @@ function bind() {
 
   document.querySelectorAll(".btn.export").forEach((b) => {
     b.onclick = async () => {
-      const r = await api.export(b.dataset.fmt);
-      toast(r.msg, r.ok ? "ok" : "err");
-      if (r.ok && r.path) { lastPath = r.path; $("btnOpenDir").style.display = ""; }
+      const polish = $("polishChk").checked;
+      const btns = document.querySelectorAll(".btn.export");
+      btns.forEach((x) => (x.disabled = true));
+      try {
+        const r = await api.export(b.dataset.fmt, polish);
+        toast(r.msg, r.ok ? "ok" : "err");
+        if (r.ok && r.path) { lastPath = r.path; $("btnOpenDir").style.display = ""; }
+      } catch (e) {
+        toast("导出异常：" + e, "err");
+      } finally {
+        btns.forEach((x) => (x.disabled = false));
+        $("polishProg").classList.add("hidden");
+      }
     };
   });
   $("btnOpenDir").onclick = () => api.open_folder(lastPath);
+
+  $("polishChk").onchange = async () => {
+    try {
+      const r = await api.update_settings({ polish_on_export: $("polishChk").checked });
+      toast($("polishChk").checked ? "已开启 AI 精校" : "已关闭 AI 精校", r.ok ? "ok" : "err");
+    } catch (e) { errs.push("polish:" + e); }
+  };
 
   $("setToggle").onclick = () => {
     const body = $("setBody");
@@ -250,6 +285,8 @@ function bind() {
       sensitivity: Number($("setSens").value),
       max_segment_sec: Number($("setMaxSeg").value),
       tail_silence_sec: Number($("setTail").value),
+      polish_model: $("setPolishModel").value.trim() || "mimo-v2.6-pro",
+      polish_on_export: $("polishChk").checked,
     });
     toast(r.msg, r.ok ? "ok" : "err");
     if (r.ok) localStorage.removeItem("vsc_keywarned");

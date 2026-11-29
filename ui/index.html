@@ -47,13 +47,18 @@
 
     <section class="card">
       <h3>导出字幕</h3>
+      <label class="check-row" title="导出前执行：合并断句 → 整段重转 → AI 校对错别字与标点">
+        <input type="checkbox" id="polishChk" checked>
+        <span>AI 精校（导出更准确）</span>
+      </label>
       <div class="btn-row">
         <button class="btn export" data-fmt="txt">TXT</button>
         <button class="btn export" data-fmt="docx">DOCX</button>
         <button class="btn export" data-fmt="srt">SRT</button>
       </div>
+      <div id="polishProg" class="prog hidden"><span id="polishProgText"></span></div>
       <button class="btn ghost wide" id="btnOpenDir" style="display:none">📂 打开输出目录</button>
-      <p class="hint">TXT / DOCX 含时间戳与元信息；SRT 可直接挂到视频播放器。</p>
+      <p class="hint">TXT / DOCX 含时间戳与元信息；SRT 可直接挂到视频播放器。开启精校后导出需多等几秒。</p>
     </section>
 
     <section class="card" id="settingsCard">
@@ -73,6 +78,7 @@
           <input id="setSens" type="range" min="0.4" max="3" step="0.1" value="1.0"></label>
         <label>单段最长（秒）<input id="setMaxSeg" type="number" min="3" max="30" step="1" value="8"></label>
         <label>尾部静音（秒）<input id="setTail" type="number" min="0.2" max="2" step="0.1" value="0.6"></label>
+        <label>精校模型<input id="setPolishModel" placeholder="mimo-v2.6-pro"></label>
         <button class="btn primary wide" id="btnSaveSet">保存设置</button>
       </div>
     </section>

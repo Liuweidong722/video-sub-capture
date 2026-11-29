@@ -31,6 +31,7 @@ if str(ROOT) not in sys.path:
 
 from core import config as cfgmod
 from core import export as exp
+from core import polish as pol
 from core.asr import MiMoASR, float_to_wav, resample
 from core.capture import SR, AudioCapture, list_loopback_devices
 from core.segmenter import Segmenter
@@ -66,6 +67,21 @@ class Backend:
         self._asr_thread: threading.Thread | None = None
         self._running = False
         self._asr = None
+        self._af_seq = 0                     # 音频缓存文件序号
+        self.polish_progress: dict | None = None  # 精校进度 {phase, cur, total}
+        self.audio_cache = cfgmod.config_dir() / "audio_cache"
+        try:
+            self.audio_cache.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            self.audio_cache = Path(os.environ.get("TEMP", ".")) / "vsc_audio_cache"
+            self.audio_cache.mkdir(parents=True, exist_ok=True)
+        # 序号接着已有缓存文件往下编（恢复会话后继续采集不覆盖旧音频）
+        try:
+            self._af_seq = max(
+                [int(f.stem.split("_")[1]) for f in self.audio_cache.glob("seg_*.wav")
+                 if f.stem.split("_")[1].isdigit()] or [0])
+        except Exception:
+            self._af_seq = 0
 
         self.segmenter = Segmenter(
             sr=SR,
@@ -209,6 +225,13 @@ class Backend:
             self.meta = {}
             self._reset_clock()
             cfgmod.save_session([], {})
+            # 清理音频缓存
+            try:
+                for f in self.audio_cache.glob("seg_*.wav"):
+                    f.unlink()
+                self._af_seq = 0
+            except Exception:
+                pass
         self._push_event("info", "已清空字幕")
         return {"ok": True, "msg": "已清空"}
 
@@ -269,6 +292,14 @@ class Backend:
             t0 = time.time()
             try:
                 wav = float_to_wav(resample(seg["audio"], SR, 16000), 16000)
+                # 缓存原始音频（供导出时整段精转）
+                af_name = ""
+                try:
+                    self._af_seq += 1
+                    af_name = f"seg_{self._af_seq:05d}.wav"
+                    (self.audio_cache / af_name).write_bytes(wav)
+                except Exception:
+                    af_name = ""
 
                 def on_delta(s, _seg=seg):
                     with self.lock:
@@ -279,8 +310,11 @@ class Backend:
                 with self.lock:
                     self.partial = None
                     if text:
-                        self.subs.append({"start": seg["start"],
-                                          "end": seg["end"], "text": text})
+                        item = {"start": seg["start"],
+                                "end": seg["end"], "text": text}
+                        if af_name:
+                            item["af"] = af_name
+                        self.subs.append(item)
                         self.version += 1
                     dt = time.time() - t0
                     self.last_latency = (self.last_latency * 0.7 + dt * 0.3
@@ -334,6 +368,8 @@ class Backend:
                 "model": self.cfg.get("model", ""),
                 "events": self.events,
                 "has_key": bool((self.cfg.get("api_key") or "").strip()),
+                "polish_progress": self.polish_progress,
+                "polish_on": bool(self.cfg.get("polish_on_export", True)),
             }
             self.events = []
             if changed:
@@ -341,10 +377,12 @@ class Backend:
             return st
 
     # ---------- 导出 ----------
-    def export(self, fmt: str = "txt"):
+    def export(self, fmt: str = "txt", polish: bool | None = None):
         fmt = str(fmt).lower()
         if fmt not in ("txt", "docx", "srt"):
             return {"ok": False, "msg": "格式不支持"}
+        if polish is None:
+            polish = bool(self.cfg.get("polish_on_export", True))
         with self.lock:
             subs = list(self.subs)
             if not subs:
@@ -374,6 +412,30 @@ class Backend:
 
         if not path:
             return {"ok": False, "msg": "已取消导出"}
+
+        # —— 精校管线：合并断句 → 整段精转 → LLM 校对 ——
+        polished_used = False
+        if polish:
+            try:
+                self.polish_progress = {"phase": "merge", "cur": 0, "total": 1}
+
+                def _prog(phase, cur, total):
+                    self.polish_progress = {"phase": phase,
+                                             "cur": int(cur), "total": int(total)}
+
+                asr = self._asr or MiMoASR(self.cfg)
+                subs2 = pol.polish_pipeline(subs, self.cfg, self.audio_cache,
+                                            asr=asr, progress=_prog)
+                if subs2 and len(subs2) >= max(1, len(subs) // 3):
+                    subs = subs2
+                    polished_used = True
+                    meta["subs"] = subs
+                    meta["polished"] = True
+            except Exception as e:
+                self._push_event("warn", f"精校未生效，已按原文导出：{e}")
+            finally:
+                self.polish_progress = None
+
         try:
             if fmt == "txt":
                 exp.export_txt(subs, meta, path)
@@ -387,9 +449,10 @@ class Backend:
         with self.lock:
             self.cfg["output_dir"] = str(Path(path).parent)
             cfgmod.save(self.cfg)
-        msg = f"已导出：{path}" if dialog_used else f"已导出（保存对话框不可用，已存到默认目录）：{path}"
+        tag = "（已精校）" if polished_used else ""
+        msg = f"已导出{tag}：{path}" if dialog_used else f"已导出{tag}（保存对话框不可用，已存到默认目录）：{path}"
         self._push_event("ok", msg)
-        return {"ok": True, "msg": msg, "path": path}
+        return {"ok": True, "msg": msg, "path": path, "polished": polished_used}
 
     def open_folder(self, path: str):
         try:
