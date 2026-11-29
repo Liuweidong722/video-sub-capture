@@ -8,6 +8,7 @@ root = os.path.dirname(SPECPATH)  # 项目根目录
 
 datas = [
     (os.path.join(root, "ui", "index.html"), "ui"),
+    (os.path.join(root, "ui", "mini.html"), "ui"),
     (os.path.join(root, "ui", "app.css"), "ui"),
     (os.path.join(root, "ui", "app.js"), "ui"),
 ]

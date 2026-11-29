@@ -69,6 +69,13 @@ class Backend:
         self._asr = None
         self._af_seq = 0                     # 音频缓存文件序号
         self.polish_progress: dict | None = None  # 精校进度 {phase, cur, total}
+
+        # 悬浮控制小窗（最小化后浮出）
+        self._main_win = None
+        self._mini_win = None
+        self._mini_auto = False              # 是否由主窗口最小化自动弹出
+        self._mini_visible = False           # 小窗当前是否可见
+        self._exiting = False                # 应用退出中（放行 mini 关闭）
         self.audio_cache = cfgmod.config_dir() / "audio_cache"
         try:
             self.audio_cache.mkdir(parents=True, exist_ok=True)
@@ -332,24 +339,34 @@ class Backend:
         if not isinstance(d, dict):
             return {"ok": False, "msg": "参数错误"}
         allowed = set(cfgmod.DEFAULTS.keys())
+        ui_keys = {"ui_theme", "ui_font_size"}
+        changed_non_ui = False
         with self.lock:
             for k, v in d.items():
                 if k in allowed:
                     try:
                         if k in ("sensitivity", "max_segment_sec", "tail_silence_sec"):
                             v = float(v)
+                        elif k == "ui_font_size":
+                            v = max(11, min(40, int(v)))
+                        elif k == "ui_theme":
+                            v = "light" if str(v) == "light" else "dark"
                     except Exception:
                         continue
+                    if k not in ui_keys and self.cfg.get(k) != v:
+                        changed_non_ui = True
                     self.cfg[k] = v
             cfgmod.save(self.cfg)
-            self.segmenter.configure(
-                sensitivity=self.cfg.get("sensitivity", 1.0),
-                max_sec=self.cfg.get("max_segment_sec", 8.0),
-                tail_sec=self.cfg.get("tail_silence_sec", 0.6),
-            )
-            self._asr = MiMoASR(self.cfg)
-        self._push_event("ok", "设置已保存")
-        return {"ok": True, "msg": "设置已保存", "settings": dict(self.cfg)}
+            if changed_non_ui:
+                self.segmenter.configure(
+                    sensitivity=self.cfg.get("sensitivity", 1.0),
+                    max_sec=self.cfg.get("max_segment_sec", 8.0),
+                    tail_sec=self.cfg.get("tail_silence_sec", 0.6),
+                )
+                self._asr = MiMoASR(self.cfg)
+                self._push_event("ok", "设置已保存")
+        msg = "设置已保存" if changed_non_ui else "已保存"
+        return {"ok": True, "msg": msg, "settings": dict(self.cfg)}
 
     # ---------- 状态（供 UI 轮询） ----------
     def get_state(self, sub_version=0):
@@ -375,6 +392,94 @@ class Backend:
             if changed:
                 st["subs"] = self.subs
             return st
+
+    # ---------- 悬浮控制小窗 ----------
+    def mini_state(self):
+        """小窗专用状态：不消费 events，避免与主窗口轮询互相抢事件。"""
+        with self.lock:
+            last = self.subs[-1]["text"] if self.subs else ""
+            return {
+                "status": self.status,
+                "err": self.err,
+                "elapsed": round(self._elapsed(), 1),
+                "count": len(self.subs),
+                "level": round(self.level, 4),
+                "last": last,
+                "running": self._running,
+                "visible": self._mini_visible,
+                "theme": self.cfg.get("ui_theme", "dark"),
+            }
+
+    def _move_mini_bottom_right(self):
+        """把小窗摆到屏幕右下角（任务栏上方）。
+
+        注意：进程已 SetProcessDPIAware，GetSystemMetrics 返回物理像素，
+        而 pywebview 的 move() 会再乘一次缩放，因此这里要先换算回逻辑像素。
+        """
+        if self._mini_win is None:
+            return
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            sw_phys = u.GetSystemMetrics(0)
+            sh_phys = u.GetSystemMetrics(1)
+            try:
+                scale = u.GetDpiForSystem() / 96.0
+            except Exception:
+                scale = 1.0
+            if scale <= 0:
+                scale = 1.0
+            sw, sh = sw_phys / scale, sh_phys / scale   # 逻辑像素
+            w, h = 340, 204
+            self._mini_win.move(max(0, int(sw - w - 18)),
+                                max(0, int(sh - h - 70)))
+        except Exception:
+            pass
+
+    def show_mini(self, auto: bool = False):
+        if self._mini_win is None:
+            return {"ok": False, "msg": "小窗未创建"}
+        if auto and not self._mini_visible:
+            self._mini_auto = True   # 仅自动弹出的，主窗恢复时才自动收起
+        try:
+            self._move_mini_bottom_right()
+            self._mini_win.show()
+            self._mini_visible = True
+            return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "msg": str(e)}
+
+    def hide_mini(self, manual: bool = False):
+        self._mini_auto = False
+        if self._mini_win is None:
+            return {"ok": False, "msg": "小窗未创建"}
+        try:
+            self._mini_win.hide()
+            self._mini_visible = False
+            return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "msg": str(e)}
+
+    def toggle_mini(self):
+        if self._mini_win is None:
+            return {"ok": False, "msg": "小窗未创建"}
+        if self._mini_visible:
+            r = self.hide_mini(manual=True)
+        else:
+            r = self.show_mini(auto=False)
+        r["visible"] = self._mini_visible
+        return r
+
+    def restore_main(self):
+        """小窗上点「返回主界面」：还原并聚焦主窗口。"""
+        if self._main_win is None:
+            return {"ok": False, "msg": "主窗口未创建"}
+        try:
+            self._main_win.restore()
+            self._main_win.show()
+            return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "msg": str(e)}
 
     # ---------- 导出 ----------
     def export(self, fmt: str = "txt", polish: bool | None = None):
@@ -512,12 +617,55 @@ def run_gui(backend: Backend, selftest: bool = False) -> int:
     import webview
 
     ui = ROOT / "ui" / "index.html"
+    mini_ui = ROOT / "ui" / "mini.html"
+    theme = "light" if backend.cfg.get("ui_theme") == "light" else "dark"
+    bg = "#f5f6f8" if theme == "light" else "#0d1117"
     window = webview.create_window(
         cfgmod.APP_TITLE, url=str(ui), js_api=backend,
         width=1180, height=760, min_size=(900, 600),
-        background_color="#0d1117",
+        background_color=bg,
     )
-    window.events.closed += backend.save_session
+    backend._main_win = window
+
+    # —— 悬浮控制小窗：无边框、置顶、初始隐藏 ——
+    mini = webview.create_window(
+        "字幕采集 · 悬浮控制", url=str(mini_ui), js_api=backend,
+        width=340, height=204, min_size=(320, 190),
+        frameless=True, easy_drag=False, on_top=True, hidden=True,
+        resizable=False, background_color=bg, shadow=True,
+    )
+    backend._mini_win = mini
+
+    def on_main_closed(*_):
+        backend._exiting = True
+        backend.save_session()
+        try:
+            if mini is not None:
+                mini.destroy()
+        except Exception:
+            pass
+
+    def on_mini_closing(*_):
+        # 小窗点关闭 = 隐藏而不是销毁；仅退出时放行
+        if backend._exiting:
+            return None
+        try:
+            backend.hide_mini(manual=True)
+        except Exception:
+            pass
+        return False  # 取消关闭
+
+    def on_minimized(*_):
+        backend.show_mini(auto=True)
+
+    def on_restored(*_):
+        if backend._mini_auto:
+            backend.hide_mini()
+
+    window.events.closed += on_main_closed
+    window.events.minimized += on_minimized
+    window.events.restored += on_restored
+    mini.events.closing += on_mini_closing
 
     exit_code = {"v": 0}
 
@@ -534,18 +682,35 @@ def run_gui(backend: Backend, selftest: bool = False) -> int:
             time.sleep(12)
             res["diag2"] = win.evaluate_js("window.__diag ? window.__diag() : null")
             res["subs"] = backend.subs
+            # 悬浮小窗自测：显示 -> JS 可用 -> 截图 -> 隐藏
             try:
+                backend.show_mini(auto=False)
+                time.sleep(1.0)
+                res["mini"] = mini.evaluate_js(
+                    "window.__miniDiag ? window.__miniDiag() : null")
                 from PIL import ImageGrab
                 img = ImageGrab.grab(all_screens=True)
                 shot = ROOT / "selftest_shot.png"
                 img.save(shot)
                 res["shot"] = str(shot)
+                # 裁出右下角小窗区域单独存一张，便于目检
+                try:
+                    w, h = img.size
+                    img.crop((max(0, w - 440), max(0, h - 330), w, h)).save(
+                        ROOT / "selftest_mini.png")
+                    res["mini_shot"] = str(ROOT / "selftest_mini.png")
+                except Exception:
+                    pass
+                backend.hide_mini(manual=True)
             except Exception as e:
-                res["shot_err"] = repr(e)
+                res["mini_err"] = repr(e)
             backend.stop()
+            want_theme = "light" if backend.cfg.get("ui_theme") == "light" else "dark"
             ok = (res.get("start", {}).get("ok") and
                   (res.get("diag2") or {}).get("loaded") and
-                  len(res["subs"]) > 0)
+                  len(res["subs"]) > 0 and
+                  (res.get("mini") or {}).get("loaded") and
+                  (res.get("mini") or {}).get("theme") == want_theme)
             res["ok"] = bool(ok)
             exit_code["v"] = 0 if ok else 1
             print("SELFTEST_RESULT=" + json.dumps(res, ensure_ascii=False, default=str),
@@ -555,7 +720,13 @@ def run_gui(backend: Backend, selftest: bool = False) -> int:
             print("SELFTEST_EXC=" + traceback.format_exc(), flush=True)
         finally:
             try:
+                backend._exiting = True
                 win.destroy()
+            except Exception:
+                pass
+            try:
+                if mini is not None:
+                    mini.destroy()
             except Exception:
                 pass
 

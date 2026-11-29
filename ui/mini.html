@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>悬浮控制</title>
+<style>
+:root {
+  --bg: rgba(17, 21, 28, 0.96);
+  --panel: #1c2129;
+  --panel-2: #21262d;
+  --bar-grad: linear-gradient(180deg, #1b2230, #161b22);
+  --meter-bg: #0d1117;
+  --last-bg: #10182a;
+  --last-border: #1f4b7a;
+  --last-text: #a5d6ff;
+  --border: #30363d;
+  --hover: #30363d;
+  --text: #e6edf3;
+  --muted: #9198a1;
+  --accent: #2f81f7;
+  --ok: #3fb950;
+  --warn: #d29922;
+  --err: #f85149;
+  --time: #79c0ff;
+  --mono: "Cascadia Mono", Consolas, monospace;
+}
+:root[data-theme="light"] {
+  --bg: rgba(248, 250, 252, 0.97);
+  --panel: #ffffff;
+  --panel-2: #eef1f5;
+  --bar-grad: linear-gradient(180deg, #f3f6fa, #e9edf3);
+  --meter-bg: #e4e8ee;
+  --last-bg: #eaf3ff;
+  --last-border: #a9cffb;
+  --last-text: #0b4f9e;
+  --border: #d3d9e0;
+  --hover: #dfe4ea;
+  --text: #1f242c;
+  --muted: #5d6672;
+  --accent: #0969da;
+  --ok: #1a7f37;
+  --warn: #9a6700;
+  --err: #cf222e;
+  --time: #0a58ca;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  font-size: 13px;
+  overflow: hidden;
+  user-select: none;
+  border: 1px solid var(--border);
+}
+/* 拖拽区：标题栏（pywebview frameless 拖动选择器 .pywebview-drag-region） */
+#bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: var(--bar-grad);
+  border-bottom: 1px solid var(--border);
+  cursor: default;
+}
+#bar button { cursor: pointer; }
+#bar .logo { font-size: 13px; }
+#bar .t { font-size: 12px; font-weight: 600; letter-spacing: .5px; flex: 1; }
+#bar button {
+  width: 24px; height: 22px;
+  border: none; border-radius: 5px;
+  background: transparent; color: var(--muted);
+  font-size: 13px; cursor: pointer; line-height: 1;
+}
+#bar button:hover { background: var(--hover); color: var(--text); }
+#bar button.close:hover { background: var(--err); color: #fff; }
+
+#body { padding: 9px 11px 11px; display: flex; flex-direction: column; gap: 8px; }
+
+/* 状态行 */
+#stat { display: flex; align-items: center; gap: 8px; }
+#pill {
+  font-size: 11px; font-weight: 700;
+  padding: 3px 9px; border-radius: 9px;
+  background: var(--panel-2); color: var(--muted);
+  border: 1px solid var(--border);
+}
+#pill.running { background: #0f3d20; color: #56d364; border-color: #1f6f31; animation: breathe 1.6s ease-in-out infinite; }
+#pill.paused  { background: #3d2f0d; color: #e3b341; border-color: #6b5416; }
+#pill.error   { background: #3d1416; color: #ff7b72; border-color: #7a2a2e; }
+:root[data-theme="light"] #pill.running { background: #dafbe1; color: #116329; border-color: #4ac26b; }
+:root[data-theme="light"] #pill.paused  { background: #fff8c5; color: #7d4e00; border-color: #d4a72c; }
+:root[data-theme="light"] #pill.error   { background: #ffebe9; color: #a40e26; border-color: #ff8182; }
+@keyframes breathe { 0%,100% { opacity: 1; } 50% { opacity: .55; } }
+#clock { font-family: var(--mono); font-size: 13px; color: var(--time); font-weight: 600; }
+#count { font-size: 11px; color: var(--muted); margin-left: auto; }
+#count b { color: var(--text); font-family: var(--mono); }
+
+/* 电平 */
+.meter { height: 5px; background: var(--meter-bg); border: 1px solid var(--border); border-radius: 3px; overflow: hidden; }
+#levelBar {
+  height: 100%; width: 0%;
+  background: linear-gradient(90deg, #238636, #d29922 70%, #f85149);
+  transition: width .12s linear;
+}
+
+/* 最近一句 */
+#last {
+  font-size: 12px; line-height: 1.5; color: var(--last-text);
+  background: var(--last-bg); border: 1px solid var(--last-border);
+  border-radius: 6px; padding: 5px 8px;
+  min-height: 30px; max-height: 44px;
+  overflow: hidden; user-select: text;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
+#last:empty::before { content: "暂无字幕…"; color: var(--muted); }
+
+/* 按钮 */
+.btns { display: flex; gap: 7px; }
+.btn {
+  flex: 1; padding: 7px 0;
+  border-radius: 7px; border: 1px solid var(--border);
+  background: var(--panel-2); color: var(--text);
+  font-size: 12px; font-weight: 700; cursor: pointer;
+  transition: filter .12s, border-color .12s;
+}
+.btn:hover:not(:disabled) { border-color: var(--accent); filter: brightness(1.15); }
+.btn:disabled { opacity: .4; cursor: not-allowed; }
+.btn.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+.btn.danger  { background: #3d1416; border-color: #7a2a2e; color: #ff7b72; }
+:root[data-theme="light"] .btn.primary { background: #0969da; border-color: #0969da; color: #fff; }
+:root[data-theme="light"] .btn.danger  { background: #ffebe9; border-color: #ff8182; color: #a40e26; }
+</style>
+</head>
+<body>
+<div id="bar" class="pywebview-drag-region">
+  <span class="logo">🎙</span>
+  <span class="t">悬浮控制</span>
+  <button id="btnBack" title="返回主界面" onmousedown="event.stopPropagation()">▢</button>
+  <button id="btnHide" title="隐藏小窗" onmousedown="event.stopPropagation()">—</button>
+  <button id="btnClose" class="close" title="隐藏小窗" onmousedown="event.stopPropagation()">×</button>
+</div>
+
+<div id="body">
+  <div id="stat">
+    <span id="pill">未运行</span>
+    <span id="clock">00:00:00</span>
+    <span id="count">字幕 <b>0</b> 条</span>
+  </div>
+  <div class="meter"><div id="levelBar"></div></div>
+  <div id="last"></div>
+  <div class="btns">
+    <button class="btn primary" id="btnStart">▶ 开始</button>
+    <button class="btn" id="btnPause" disabled>⏸ 暂停</button>
+    <button class="btn danger" id="btnStop" disabled>■ 停止</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+let api = null;
+let lastStatus = "";
+let lastTheme = "dark";
+let levelShown = 0;
+const $ = (id) => document.getElementById(id);
+
+/* 启动即用本地缓存套主题，避免首轮轮询前闪暗色 */
+try {
+  const t0 = localStorage.getItem("vsc_theme");
+  if (t0) document.documentElement.dataset.theme = t0;
+} catch (e) {}
+
+function fmt(t) {
+  t = Math.max(0, Number(t) || 0);
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = Math.floor(t % 60);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(h)}:${p(m)}:${p(s)}`;
+}
+
+function applyTheme(t) {
+  const v = (t === "light") ? "light" : "dark";
+  lastTheme = v;
+  if (document.documentElement.dataset.theme !== v) {
+    document.documentElement.dataset.theme = v;
+  }
+}
+
+function apply(st) {
+  applyTheme(st.theme);
+  const stt = st.status || "idle";
+  const pill = $("pill");
+  const TXT = { idle: "未运行", running: "采集中", paused: "已暂停", error: "出错" };
+  pill.textContent = TXT[stt] || stt;
+  pill.className = (stt === "idle") ? "" : stt;
+  lastStatus = stt;
+
+  $("clock").textContent = fmt(st.elapsed);
+  $("count").innerHTML = "字幕 <b>" + (st.count || 0) + "</b> 条";
+
+  levelShown = levelShown * 0.75 + (st.level || 0) * 0.25;
+  $("levelBar").style.width = Math.min(100, levelShown * 320) + "%";
+
+  $("last").textContent = st.last || "";
+
+  const running = stt === "running" || stt === "paused" || stt === "error";
+  $("btnStart").disabled = running;
+  $("btnPause").disabled = !running;
+  $("btnStop").disabled = !running;
+  $("btnPause").textContent = stt === "paused" ? "▶ 继续" : "⏸ 暂停";
+}
+
+async function poll() {
+  if (!api) return;
+  try { apply(await api.mini_state()); } catch (e) { /* 主窗口可能在退出 */ }
+}
+
+async function init() {
+  if (api) return;
+  api = window.pywebview.api;
+  $("btnStart").onclick = async () => { try { await api.start(null); } catch (e) {} poll(); };
+  $("btnPause").onclick = async () => {
+    try {
+      const st = await api.mini_state();
+      if (st.status === "paused") await api.resume(); else await api.pause();
+    } catch (e) {}
+    poll();
+  };
+  $("btnStop").onclick = async () => { try { await api.stop(); } catch (e) {} poll(); };
+  $("btnBack").onclick = async () => { try { await api.restore_main(); } catch (e) {} };
+  $("btnHide").onclick = async () => { try { await api.hide_mini(true); } catch (e) {} };
+  $("btnClose").onclick = async () => { try { await api.hide_mini(true); } catch (e) {} };
+  poll();
+  setInterval(poll, 350);
+}
+
+/* 供自测调用 */
+window.__miniDiag = () => ({
+  loaded: true,
+  status: lastStatus,
+  theme: lastTheme,
+  hasApi: !!api,
+});
+
+window.addEventListener("pywebviewready", init);
+setTimeout(() => { if (!api && window.pywebview) init(); }, 400);
+</script>
+</body>
+</html>

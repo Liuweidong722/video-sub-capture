@@ -10,9 +10,37 @@ let autoFollow = true;
 let lastPath = "";
 let clearArmed = false;
 let levelShown = 0;
+let curFont = 17;
 const errs = [];
 
 const $ = (id) => document.getElementById(id);
+
+/* ---------- 主题 / 字号 ---------- */
+function applyTheme(t, persist) {
+  const theme = t === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = theme;
+  const btn = $("btnTheme");
+  if (btn) {
+    btn.textContent = theme === "light" ? "☀ 白天" : "🌙 夜间";
+    btn.classList.toggle("active", theme === "light");
+  }
+  if (persist !== false) {
+    localStorage.setItem("vsc_theme", theme);
+    if (api) api.update_settings({ ui_theme: theme }).catch(() => {});
+  }
+}
+
+function applyFont(px, persist) {
+  px = Math.max(11, Math.min(40, Math.round(Number(px) || 17)));
+  curFont = px;
+  document.documentElement.style.setProperty("--sub-size", px + "px");
+  const val = $("fontVal");
+  if (val) val.textContent = px;
+  if (persist !== false) {
+    localStorage.setItem("vsc_font", String(px));
+    if (api) api.update_settings({ ui_font_size: px }).catch(() => {});
+  }
+}
 
 function fmt(t) {
   t = Math.max(0, Number(t) || 0);
@@ -200,6 +228,9 @@ async function loadSettings() {
     $("setTail").value = s.tail_silence_sec || 0.6;
     $("setPolishModel").value = s.polish_model || "mimo-v2.6-pro";
     $("polishChk").checked = s.polish_on_export !== false;
+    // 主题 / 字号：以配置为准，localStorage 仅作首屏快显
+    applyTheme(s.ui_theme || localStorage.getItem("vsc_theme") || "dark", false);
+    applyFont(s.ui_font_size || localStorage.getItem("vsc_font") || 17, false);
     if (s.output_dir) lastPath = s.output_dir + "\\x";
   } catch (e) { errs.push("set:" + e); }
 }
@@ -241,6 +272,22 @@ function bind() {
     toast(r.msg, r.ok ? "ok" : "err");
   };
   $("btnRefresh").onclick = refreshDevices;
+
+  /* —— 顶栏工具：字号 / 昼夜 / 悬浮窗 —— */
+  $("fontMinus").onclick = () => applyFont(curFont - 1);
+  $("fontPlus").onclick = () => applyFont(curFont + 1);
+  $("btnTheme").onclick = () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    applyTheme(next);
+    toast(next === "light" ? "已切换为白天模式" : "已切换为夜间模式", "ok");
+  };
+  $("btnMini").onclick = async () => {
+    try {
+      const r = await api.toggle_mini();
+      if (!r.ok) { toast(r.msg, "err"); return; }
+      $("btnMini").classList.toggle("active", !!r.visible);
+    } catch (e) { toast("悬浮窗异常：" + e, "err"); }
+  };
 
   document.querySelectorAll(".btn.export").forEach((b) => {
     b.onclick = async () => {
@@ -315,6 +362,12 @@ window.__diag = () => ({
 });
 
 /* ---------- 启动 ---------- */
+// 首屏快显：在 pywebview 就绪前先用 localStorage 应用主题/字号，避免闪烁
+try {
+  applyTheme(localStorage.getItem("vsc_theme") || "dark", false);
+  applyFont(localStorage.getItem("vsc_font") || 17, false);
+} catch (e) { /* ignore */ }
+
 async function init() {
   if (api) return;
   api = window.pywebview.api;
