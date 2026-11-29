@@ -1,6 +1,6 @@
 ; 网页视频字幕采集器 —— Inno Setup 安装脚本
 #define MyAppName "网页视频字幕采集器"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.3.1"
 #define MyAppPublisher "BMB-LiuWD"
 #define MyAppCopyright "© 2026 BMB-LiuWD 版权所有"
 #define MyExeName "VideoSubCapture.exe"

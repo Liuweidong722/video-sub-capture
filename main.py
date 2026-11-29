@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -67,6 +68,26 @@ def hms(sec: float) -> str:
     """秒 → HH:MM:SS"""
     s = max(0, int(float(sec or 0)))
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def _norm_file_types(types) -> list:
+    """把文件过滤串归一化成 pywebview 6 能接受的格式。
+
+    pywebview 6 的校验正则为 ``^([\\w ]+)\\(\\*(...)\\)$`` —— 描述部分只允许
+    字母/汉字/空格；出现 “/”、“、” 等字符会直接抛
+    ``ValueError: ... is not a valid file filter``，整个对话框就打不开了。
+    """
+    out = []
+    for t in types:
+        s = str(t)
+        m = re.match(r"^\s*(.*?)\s*\((.*)\)\s*$", s)
+        if not m:
+            out.append(s)
+            continue
+        desc = re.sub(r"[^\w ]", " ", m.group(1))
+        desc = re.sub(r"\s+", " ", desc).strip() or "文件"
+        out.append(f"{desc} ({m.group(2)})")
+    return out
 
 
 # ---------------------------------------------------------------- 后端
@@ -541,6 +562,52 @@ class Backend:
         except Exception as e:
             return {"ok": False, "msg": str(e)}
 
+    # ---------- 原生文件对话框 ----------
+    def _file_dialog(self, kind: str, directory: str = "",
+                     save_filename: str = "", file_types=()) -> str | None:
+        """弹原生文件对话框，返回选中路径（取消则 None）。
+
+        pywebview 6 起模块级 webview.create_file_dialog 已被移除，
+        必须调用窗口对象的 window.create_file_dialog()。
+        kind: open / save / folder
+        """
+        import webview
+
+        win = self._main_win
+        if win is None:
+            try:
+                win = webview.active_window()
+            except Exception:
+                win = None
+        if win is None:
+            raise RuntimeError("主窗口尚未就绪")
+
+        fd = getattr(webview, "FileDialog", None)
+        if fd is not None:
+            dtype = {"open": fd.OPEN, "save": fd.SAVE, "folder": fd.FOLDER}[kind]
+        else:                                   # 老版本兜底
+            dtype = {"open": webview.OPEN_DIALOG, "save": webview.SAVE_DIALOG,
+                     "folder": webview.FOLDER_DIALOG}[kind]
+
+        kwargs = {"directory": str(directory or "")}
+        # 目录不存在时 pywebview 会退回 HOMEPATH（无盘符，对话框会跑到奇怪位置）
+        if not os.path.isdir(kwargs["directory"]):
+            for cand in (Path.home() / "Documents", Path.home()):
+                if os.path.isdir(cand):
+                    kwargs["directory"] = str(cand)
+                    break
+            else:
+                kwargs["directory"] = ""
+        if kind == "save" and save_filename:
+            kwargs["save_filename"] = save_filename
+        if kind in ("open", "save") and file_types:
+            kwargs["file_types"] = tuple(_norm_file_types(file_types))
+
+        res = win.create_file_dialog(dtype, **kwargs)
+        if not res:
+            return None
+        return str(res[0] if isinstance(res, (list, tuple)) else res)
+
     # ---------- 导出 ----------
     def export(self, fmt: str = "txt", polish: bool | None = None):
         fmt = str(fmt).lower()
@@ -562,22 +629,19 @@ class Backend:
         name = f"字幕_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{fmt}"
         path = None
         dialog_used = True
+        types = {"txt": ("文本文件 (*.txt)",),
+                 "docx": ("Word 文档 (*.docx)",),
+                 "srt": ("字幕文件 (*.srt)",)}[fmt]
         try:
-            import webview
-            types = {"txt": ("文本文件 (*.txt)",),
-                     "docx": ("Word 文档 (*.docx)",),
-                     "srt": ("字幕文件 (*.srt)",)}[fmt]
-            res = webview.create_file_dialog(
-                webview.SAVE_DIALOG, directory=out_dir,
-                save_filename=name, file_types=types)
-            if res:
-                path = str(res[0] if isinstance(res, (list, tuple)) else res)
-        except Exception:
+            path = self._file_dialog("save", directory=out_dir,
+                                     save_filename=name, file_types=types)
+        except Exception as e:
             dialog_used = False
             path = str(Path(out_dir) / name)
+            self._push_event("warn", f"保存对话框不可用，改存默认目录：{e}")
 
         if not path:
-            return {"ok": False, "msg": "已取消导出"}
+            return {"ok": False, "cancel": True, "msg": "已取消导出"}
 
         # —— 精校管线：合并断句 →（深度：整段精转）→ LLM 校对 ——
         polished_used = False
@@ -639,17 +703,12 @@ class Backend:
 
         out_dir = self.cfg.get("output_dir") or str(Path.home() / "Documents")
         try:
-            import webview
-            res = webview.create_file_dialog(
-                webview.OPEN_DIALOG, directory=out_dir,
-                allow_multiple=False, file_types=afmod.DIALOG_TYPES)
+            path = self._file_dialog("open", directory=out_dir,
+                                     file_types=afmod.DIALOG_TYPES)
         except Exception as e:
             return {"ok": False, "msg": f"打开文件对话框失败：{e}"}
-        if not res:
-            return {"ok": False, "msg": "已取消"}
-        path = str(res[0] if isinstance(res, (list, tuple)) else res)
         if not path:
-            return {"ok": False, "msg": "已取消"}
+            return {"ok": False, "cancel": True, "msg": "已取消"}
         return self.start_import(path)
 
     def start_import(self, path: str):

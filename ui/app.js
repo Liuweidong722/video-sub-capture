@@ -306,6 +306,7 @@ function bind() {
       btns.forEach((x) => (x.disabled = true));
       try {
         const r = await api.export(b.dataset.fmt, polish);
+        if (r.cancel) return;                 // 用户点了取消，不提示错误
         toast(r.msg, r.ok ? "ok" : "err");
         if (r.ok && r.path) { lastPath = r.path; $("btnOpenDir").style.display = ""; }
       } catch (e) {
@@ -334,6 +335,7 @@ function bind() {
     resetImportBtn();
     try {
       const r = await api.import_audio();
+      if (r.cancel) return;                 // 用户点了取消，不提示错误
       toast(r.msg, r.ok ? "ok" : "err");
       if (r.ok) { autoFollow = true; lastPath = r.path || lastPath; }
     } catch (e) {

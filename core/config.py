@@ -6,7 +6,7 @@ from pathlib import Path
 
 APP_NAME = "VideoSubCapture"
 APP_TITLE = "网页视频字幕采集器"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 APP_COPYRIGHT = "© 2026 BMB-LiuWD 版权所有"
 
 DEFAULTS = {

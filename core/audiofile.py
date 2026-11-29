@@ -24,7 +24,9 @@ AUDIO_EXT = (".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".wma", ".opus",
 VIDEO_EXT = (".mp4", ".mkv", ".mov", ".avi", ".flv", ".wmv", ".ts", ".webm", ".m4v")
 
 # 打开文件对话框用的过滤串（Windows 格式，分号分隔）
-DIALOG_TYPES = ("音频/视频文件 (*.mp3;*.wav;*.m4a;*.aac;*.flac;*.ogg;*.wma;*.opus;*.mp4;*.mkv;*.mov;*.avi;*.wmv)",
+# 注意：pywebview 6 的过滤串校验正则为 ^([\w ]+)\(...\)$，
+# 描述部分只允许字母/汉字/空格，不能出现 “/” 等符号，否则整个过滤串被判非法。
+DIALOG_TYPES = ("音频及视频文件 (*.mp3;*.wav;*.m4a;*.aac;*.flac;*.ogg;*.wma;*.opus;*.mp4;*.mkv;*.mov;*.avi;*.wmv)",
                 "音频文件 (*.mp3;*.wav;*.m4a;*.aac;*.flac;*.ogg;*.wma)",
                 "所有文件 (*.*)")
 
